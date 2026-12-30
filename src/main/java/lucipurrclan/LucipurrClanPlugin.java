@@ -20,6 +20,8 @@ import java.util.Set;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
@@ -106,6 +108,7 @@ public class LucipurrClanPlugin extends Plugin
     private volatile int placingRallyPartyId;
     private BufferedImage memberMapIcon;
     private ExecutorService io;
+    private ScheduledExecutorService retryScheduler;
     private volatile String token;
     private volatile String tokenPlayer;
     private volatile boolean tokenVerified;
@@ -136,6 +139,7 @@ public class LucipurrClanPlugin extends Plugin
         running = true;
         loggedOut = "true".equals(configManager.getConfiguration("lucipurrclan", "serviceLoggedOut"));
         io = Executors.newSingleThreadExecutor(r -> { Thread t = new Thread(r, "lucipurr-api"); t.setDaemon(true); return t; });
+        retryScheduler = Executors.newSingleThreadScheduledExecutor(r -> { Thread t = new Thread(r, "lucipurr-api-retry"); t.setDaemon(true); return t; });
         token = config.memberToken();
         tokenPlayer = null;
         tokenVerified = false;
@@ -318,6 +322,7 @@ public class LucipurrClanPlugin extends Plugin
         clearRallyMapPoint();
         if (token != null && !token.isEmpty()) io.submit(() -> { try { request("DELETE", "/v1/presence", null); } catch (Exception ignored) { } });
         io.shutdown();
+        if (retryScheduler != null) retryScheduler.shutdownNow();
         SwingUtilities.invokeLater(() -> {
             if (navigation != null) toolbar.removeNavigation(navigation);
             navigation = null;
@@ -821,7 +826,18 @@ public class LucipurrClanPlugin extends Plugin
             catch (ServiceUnavailableException ex)
             {
                 if (!"GET".equals(method) || attempt >= 3 || loggedOut || !running) throw ex;
-                Thread.sleep(750L << attempt);
+                try
+                {
+                    return retryScheduler.schedule(() -> requestOnce(method, path, body, authToken),
+                        750L << attempt, TimeUnit.MILLISECONDS).get();
+                }
+                catch (ExecutionException retryError)
+                {
+                    Throwable cause = retryError.getCause();
+                    if (cause instanceof ServiceUnavailableException) continue;
+                    if (cause instanceof Exception) throw (Exception)cause;
+                    throw new Exception(cause);
+                }
             }
         }
     }
