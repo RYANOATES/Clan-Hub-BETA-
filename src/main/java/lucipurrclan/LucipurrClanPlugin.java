@@ -8,10 +8,6 @@ import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.Rectangle;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -24,6 +20,7 @@ import java.util.Set;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import net.runelite.api.Client;
@@ -57,6 +54,11 @@ import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.ui.overlay.worldmap.WorldMapPoint;
 import net.runelite.client.ui.overlay.worldmap.WorldMapPointManager;
 import net.runelite.client.util.ImageUtil;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
 
 @PluginDescriptor(
     name = "Clan Hub Beta",
@@ -70,6 +72,7 @@ public class LucipurrClanPlugin extends Plugin
     @Inject private LucipurrClanConfig config;
     @Inject private ConfigManager configManager;
     @Inject private Gson gson;
+    @Inject private OkHttpClient okHttpClient;
     @Inject private ClientThread clientThread;
     @Inject private OverlayManager overlayManager;
     @Inject private ClanInviteOverlay inviteOverlay;
@@ -831,20 +834,28 @@ public class LucipurrClanPlugin extends Plugin
     private JsonObject requestOnce(String method, String path, JsonObject body, String authToken) throws Exception
     {
         if (loggedOut && !("DELETE".equals(method) && "/v1/presence".equals(path))) throw new Exception("Logged out of clan service");
-        HttpURLConnection connection = (HttpURLConnection)new URL(API + path).openConnection();
-        connection.setRequestMethod(method); connection.setConnectTimeout(5000); connection.setReadTimeout(5000);
-        connection.setRequestProperty("Accept", "application/json");
-        if (authToken != null && !authToken.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + authToken);
-        if (body != null) { connection.setDoOutput(true); connection.setRequestProperty("Content-Type", "application/json"); try (OutputStream out = connection.getOutputStream()) { out.write(gson.toJson(body).getBytes(StandardCharsets.UTF_8)); } }
-        int status = connection.getResponseCode();
-        try (InputStream in = status < 400 ? connection.getInputStream() : connection.getErrorStream())
+        Request.Builder builder = new Request.Builder().url(API + path).header("Accept", "application/json");
+        if (authToken != null && !authToken.isEmpty()) builder.header("Authorization", "Bearer " + authToken);
+        RequestBody requestBody = body == null ? null
+            : RequestBody.create(MediaType.parse("application/json; charset=utf-8"), gson.toJson(body));
+        if (requestBody == null && ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method)))
+            requestBody = RequestBody.create(null, new byte[0]);
+        builder.method(method, requestBody);
+        OkHttpClient boundedClient = okHttpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .build();
+        try (Response response = boundedClient.newCall(builder.build()).execute())
         {
+            int status = response.code();
             if (status == 503) throw new ServiceUnavailableException();
-            JsonObject result = gson.fromJson(new String(in.readAllBytes(), StandardCharsets.UTF_8), JsonObject.class);
+            String responseText = response.body() == null ? "{}" : response.body().string();
+            JsonObject result = gson.fromJson(responseText, JsonObject.class);
+            if (result == null) result = new JsonObject();
             if (status >= 400) throw new Exception(result.has("error") ? result.get("error").getAsString() : "HTTP " + status);
             return result;
         }
-        finally { connection.disconnect(); }
     }
 
     private void showStatus(String message) { SwingUtilities.invokeLater(() -> { if (panel != null) panel.setState(false, config.sharePresence(), config.shareLocation(), message); }); }
@@ -974,3 +985,4 @@ public class LucipurrClanPlugin extends Plugin
         });
     }
 }
+
